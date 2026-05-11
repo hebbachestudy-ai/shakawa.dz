@@ -1,0 +1,189 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Default deny catch-all
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+    function isSignedIn() { return request.auth != null; }
+    function isValidId(id) { return id is string && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$'); }
+    function incoming() { return request.resource.data; }
+    function existing() { return resource.data; }
+    
+    function isOwner(uid) {
+      return isSignedIn() && request.auth.uid == uid;
+    }
+    
+    function getUserData() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+    }
+
+    function isAdmin() {
+      return isSignedIn() && (
+        request.auth.token.email == "hebbache.study@gmail.com" || 
+        (exists(/databases/$(database)/documents/users/$(request.auth.uid)) && 
+         getUserData().role == 'Admin')
+      );
+    }
+
+    function hasAnyRole(roles) {
+      return isSignedIn() && (
+        request.auth.token.email == "hebbache.study@gmail.com" || 
+        (exists(/databases/$(database)/documents/users/$(request.auth.uid)) && 
+         (getUserData().role == 'Admin' || getUserData().role in roles))
+      );
+    }
+
+    // ===============================================================
+    // Validation Blueprints
+    // ===============================================================
+    function isValidUser(data) {
+      return data.keys().hasAll(['uid', 'email', 'role', 'name', 'status']) &&
+             data.uid == request.auth.uid &&
+             data.email is string &&
+             data.role in ['Admin', 'BranchManager', 'Citizen', 'Inspection', 'Authority', 'Maintenance', 'Contractor', 'Coordinator', 'Supervisor', 'wali'] &&
+             data.name is string && data.name.size() > 0 && data.name.size() <= 200 &&
+             data.status in ['Active', 'Frozen'];
+    }
+
+    function isValidReport(data) {
+      let requiredFields = ['type', 'location', 'photoUrl', 'status', 'citizenUid', 'createdAt', 'district', 'municipality', 'region', 'province', 'targetEntity'];
+      return data.keys().hasAll(requiredFields) &&
+             data.citizenUid == request.auth.uid &&
+             data.status == 'New' &&
+             data.targetEntity in ['Municipality', 'Sonelgaz', 'ADE', 'ONA'] &&
+             data.type is string &&
+             data.district is string &&
+             data.municipality is string &&
+             data.region is string &&
+             data.createdAt == request.time;
+    }
+
+    // ===============================================================
+    // Rules
+    // ===============================================================
+
+    match /users/{uid} {
+      allow read: if isSignedIn();
+      
+      allow create: if isSignedIn() && (
+        (isOwner(uid) && incoming().role == 'Citizen' && isValidUser(incoming())) || 
+        isAdmin()
+      );
+      
+      allow update: if isSignedIn() && (
+        isAdmin() || 
+        (isOwner(uid) && incoming().role == resource.data.role && isValidUser(incoming()))
+      );
+      
+      allow delete: if isAdmin();
+    }
+
+    match /reports/{reportId} {
+      allow read: if isSignedIn();
+      
+      allow create: if isSignedIn() && (
+        (incoming().citizenUid == request.auth.uid && isValidReport(incoming())) ||
+        isAdmin() ||
+        hasAnyRole(['Inspection', 'Authority', 'BranchManager'])
+      );
+      
+      allow update: if isSignedIn() && (
+        isAdmin() ||
+        // Citizen can add notes or update limited fields if they own it
+        (isOwner(resource.data.citizenUid) && incoming().citizenUid == resource.data.citizenUid) ||
+        // Staff can update statuses
+        hasAnyRole(['Inspection', 'Authority', 'BranchManager', 'Maintenance', 'Contractor'])
+      );
+      
+      allow delete: if isAdmin() || hasAnyRole(['Inspection', 'Authority', 'BranchManager']);
+    }
+
+    match /Reports/{reportId} {
+      // Compatibility collection
+      allow read: if isSignedIn();
+      allow create: if isSignedIn() && (
+        (incoming().userId == request.auth.uid) ||
+        isAdmin()
+      );
+      allow update, delete: if isAdmin();
+    }
+
+    match /monthly_reports/{reportId} {
+      allow read: if hasAnyRole(['Admin', 'Authority', 'BranchManager']);
+      allow create: if hasAnyRole(['Admin', 'BranchManager']);
+      allow update, delete: if isAdmin();
+    }
+
+    match /metadata/counters {
+      allow read, update, create: if isSignedIn();
+      allow delete: if isAdmin();
+    }
+
+    match /test/connection {
+      allow read: if true;
+    }
+
+    function isValidProject(data) {
+      let required = ['title', 'description', 'ownerDirectorateId', 'status', 'priority', 'wilaya', 'createdAt', 'updatedAt'];
+      return data.keys().hasAll(required) &&
+             data.title is string && data.title.size() > 0 && data.title.size() <= 500 &&
+             data.status in ['under_review', 'waiting_for_directorates', 'waiting_for_budget', 'reserved_area', 'ready_to_start', 'in_progress', 'completed', 'cancelled'] &&
+             data.priority in ['Low', 'Medium', 'High', 'Urgent'] &&
+             data.createdAt == request.time &&
+             data.updatedAt == request.time;
+    }
+
+    match /projects/{projectId} {
+      allow read: if hasAnyRole(['Admin', 'Coordinator', 'Authority', 'BranchManager', 'Supervisor', 'wali']);
+      allow create: if hasAnyRole(['Admin', 'Coordinator', 'Authority']) && 
+                    isValidId(projectId) && isValidProject(incoming());
+      allow update: if (hasAnyRole(['Admin', 'Coordinator', 'wali']) || 
+                        (hasAnyRole(['Authority']) && existing().ownerDirectorateId == getUserData().entity)) &&
+                    incoming().createdAt == existing().createdAt &&
+                    incoming().updatedAt == request.time;
+      allow delete: if isAdmin();
+    }
+
+    match /administrative_decisions/{decisionId} {
+      allow read: if hasAnyRole(['Admin', 'Coordinator', 'Authority', 'wali']);
+      allow create: if hasAnyRole(['Admin', 'wali']);
+      allow update, delete: if isAdmin();
+    }
+
+    match /coordination_requests/{requestId} {
+      allow read: if hasAnyRole(['Admin', 'Coordinator', 'Authority', 'wali']);
+      allow create: if hasAnyRole(['Admin', 'Coordinator']);
+      allow update, delete: if isAdmin();
+    }
+
+    match /directorate_responses/{responseId} {
+      allow read: if hasAnyRole(['Admin', 'Coordinator', 'Authority', 'wali']);
+      allow create: if hasAnyRole(['Admin', 'Authority']);
+      allow update: if isAdmin() || (isSignedIn() && resource.data.directorateId == getUserData().entity);
+      allow delete: if isAdmin();
+    }
+
+    match /conflicts/{conflictId} {
+      allow read: if hasAnyRole(['Admin', 'Coordinator', 'Authority', 'Supervisor', 'wali']);
+      allow create, update: if hasAnyRole(['Admin', 'Coordinator', 'wali']);
+      allow delete: if isAdmin();
+    }
+
+    match /no_conflict_certificates/{certId} {
+      allow read: if isSignedIn();
+      allow create: if hasAnyRole(['Admin', 'Coordinator', 'wali']);
+      allow update, delete: if isAdmin();
+    }
+
+    match /project_logs/{logId} {
+      allow read: if hasAnyRole(['Admin', 'Coordinator', 'Authority', 'Supervisor', 'wali']);
+      allow create: if isSignedIn();
+      allow update, delete: if false;
+    }
+  }
+}
